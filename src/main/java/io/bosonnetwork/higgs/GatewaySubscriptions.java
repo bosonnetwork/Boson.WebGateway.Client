@@ -28,10 +28,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadLocalRandom;
 
-import io.vertx.core.Context;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
@@ -51,6 +51,7 @@ import io.bosonnetwork.Value;
 import io.bosonnetwork.higgs.exceptions.HiggsException;
 import io.bosonnetwork.utils.MonotonicClock;
 import io.bosonnetwork.vertx.ContextualFuture;
+import io.bosonnetwork.vertx.VertxContext;
 
 /**
  * A {@link HiggsNode}'s DHT subscriptions, held by its gateway and read from the gateway's event stream.
@@ -107,8 +108,9 @@ final class GatewaySubscriptions {
 	private static final long SILENCE_MILLIS = 90_000;
 	// How long a target the gateway refused waits before it is asked again.
 	private static final long REFUSED_RETRY_MILLIS = 30_000;
+	private static final long NO_TIMER = -1L;
 
-	private final Context context;
+	private final VertxContext context;
 	private final Transport transport;
 	private final long gracePeriod;
 
@@ -116,9 +118,9 @@ final class GatewaySubscriptions {
 
 	private @Nullable HttpClientResponse reader;
 	private boolean connecting;
-	private long reconnectTimer;
-	private long watchdogTimer;
-	private long graceTimer;
+	private long reconnectTimer = NO_TIMER;
+	private long watchdogTimer = NO_TIMER;
+	private long graceTimer = NO_TIMER;
 	private long lastBytesAt;
 	private @Nullable String lastEventId;
 	private long retryMillis = 3000;
@@ -128,9 +130,9 @@ final class GatewaySubscriptions {
 
 	private static final Logger log = LoggerFactory.getLogger(GatewaySubscriptions.class);
 
-	GatewaySubscriptions(Context context, Transport transport, long gracePeriod) {
-		this.context = context;
-		this.transport = transport;
+	GatewaySubscriptions(VertxContext context, Transport transport, long gracePeriod) {
+		this.context = Objects.requireNonNull(context, "context");
+		this.transport = Objects.requireNonNull(transport, "transport");
 		this.gracePeriod = gracePeriod;
 	}
 
@@ -141,7 +143,7 @@ final class GatewaySubscriptions {
 		int subscribedNodes = -1;
 		@Nullable Value latestValue;
 		final Map<Long, PeerInfo> latestPeers = new LinkedHashMap<>();
-		long retryTimer;
+		long retryTimer = NO_TIMER;
 
 		Entry(Key key) {
 			this.key = key;
@@ -163,10 +165,10 @@ final class GatewaySubscriptions {
 	private final class Sub implements Subscription {
 		final Entry entry;
 		final SubscriptionListener<Object> listener;
-		final Promise<Subscription> ready = Promise.promise();
+		final Promise<Subscription> ready = context.promise();
 		int lastSequenceNumber;
 		final Map<Long, Integer> peers = new HashMap<>();
-		boolean cancelled;
+		volatile boolean cancelled;
 		volatile int subscribedNodes;
 
 		@SuppressWarnings("unchecked")
@@ -193,9 +195,9 @@ final class GatewaySubscriptions {
 
 		@Override
 		public CompletableFuture<Void> cancel() {
-			return ContextualFuture.of(ContextualFuture.callOnContext(context, () -> {
+			return ContextualFuture.ofCaller(context.call(() -> {
 				release(this);
-				return Future.<Void>succeededFuture();
+				return context.succeededFuture();
 			}));
 		}
 
@@ -238,11 +240,11 @@ final class GatewaySubscriptions {
 	 * @return the subscription, once the gateway has said how many storing nodes watch the target
 	 */
 	Future<Subscription> subscribe(Kind kind, Id id, int knownSequenceNumber, SubscriptionListener<?> listener) {
-		return ContextualFuture.callOnContext(context, () -> {
+		return context.call(() -> {
 			if (stopped)
-				return Future.failedFuture(new IllegalStateException("Node not running"));
+				return context.failedFuture(new IllegalStateException("Node not running"));
 			if (replaced)
-				return Future.failedFuture(replacedError());
+				return context.failedFuture(replacedError());
 
 			cancelGrace();
 			Key key = new Key(kind, id);
@@ -287,7 +289,7 @@ final class GatewaySubscriptions {
 				body.add(target);
 			}
 
-			requests.add(onContext(transport.subscribe(new JsonObject().put("targets", body))).<Void>transform(ar -> {
+			requests.add(context.onContext(transport.subscribe(new JsonObject().put("targets", body))).<Void>transform(ar -> {
 				if (ar.failed()) {
 					HiggsException error = ar.cause() instanceof HiggsException he ? he :
 							new HiggsException("Gateway request failed", ar.cause());
@@ -307,10 +309,12 @@ final class GatewaySubscriptions {
 									"Subscription refused: " + result.getString("reason", "refused")));
 					}
 				}
-				return Future.succeededFuture();
+				return context.succeededFuture();
 			}));
 		}
-		return Future.join(requests).mapEmpty();
+		if (requests.isEmpty())
+			return context.succeededFuture();
+		return context.onContext(Future.join(requests)).mapEmpty();
 	}
 
 	// A target the gateway did not take, or no longer watches. Subscriptions still waiting for their first
@@ -345,19 +349,19 @@ final class GatewaySubscriptions {
 
 	private void drop(Entry entry) {
 		entries.remove(entry.key);
-		if (entry.retryTimer != 0) {
-			context.owner().cancelTimer(entry.retryTimer);
-			entry.retryTimer = 0;
+		if (entry.retryTimer != NO_TIMER) {
+			context.cancelTimer(entry.retryTimer);
+			entry.retryTimer = NO_TIMER;
 		}
 		if (entries.isEmpty())
 			startGrace();
 	}
 
 	private void retryLater(Entry entry) {
-		if (entry.retryTimer != 0 || stopped || replaced)
+		if (entry.retryTimer != NO_TIMER || stopped || replaced)
 			return;
-		entry.retryTimer = context.owner().setTimer(REFUSED_RETRY_MILLIS, t -> {
-			entry.retryTimer = 0;
+		entry.retryTimer = context.setTimer(REFUSED_RETRY_MILLIS, t -> {
+			entry.retryTimer = NO_TIMER;
 			if (entries.get(entry.key) == entry && !stopped && !replaced)
 				post(List.of(entry)).onSuccess(v -> ensureReader());
 		});
@@ -376,43 +380,43 @@ final class GatewaySubscriptions {
 			return;
 
 		if (!stopped && !replaced)
-			onContext(transport.unsubscribe(entry.key.kind.value(), entry.key.id))
+			context.onContext(transport.unsubscribe(entry.key.kind.value(), entry.key.id))
 					.onFailure(e -> log.debug("Unsubscribing {} failed: {}", entry.key.id, e.getMessage()));
 		drop(entry);
 	}
 
 	private void startGrace() {
 		cancelGrace();
-		graceTimer = context.owner().setTimer(Math.max(1, gracePeriod), t -> {
-			graceTimer = 0;
+		graceTimer = context.setTimer(Math.max(1, gracePeriod), t -> {
+			graceTimer = NO_TIMER;
 			if (!entries.isEmpty() || stopped)
 				return;
 			closeReader();
 			lastEventId = null;
 			if (!replaced)
-				onContext(transport.deleteStream())
+				context.onContext(transport.deleteStream())
 						.onFailure(e -> log.debug("Deleting the subscription stream failed: {}", e.getMessage()));
 		});
 	}
 
 	private void cancelGrace() {
-		if (graceTimer != 0) {
-			context.owner().cancelTimer(graceTimer);
-			graceTimer = 0;
+		if (graceTimer != NO_TIMER) {
+			context.cancelTimer(graceTimer);
+			graceTimer = NO_TIMER;
 		}
 	}
 
 	// ---- The event stream -----------------------------------------------------------------------
 
 	private void ensureReader() {
-		if (reader != null || connecting || reconnectTimer != 0 || stopped || replaced || entries.isEmpty())
+		if (reader != null || connecting || reconnectTimer != NO_TIMER || stopped || replaced || entries.isEmpty())
 			return;
 		connect();
 	}
 
 	private void connect() {
 		connecting = true;
-		onContext(transport.openStream(lastEventId)).onComplete(ar -> {
+		context.onContext(transport.openStream(lastEventId)).onComplete(ar -> {
 			connecting = false;
 			if (stopped || replaced) {
 				if (ar.succeeded())
@@ -472,7 +476,7 @@ final class GatewaySubscriptions {
 			}
 		});
 
-		response.handler(chunk -> {
+		response.handler(chunk -> context.run(() -> {
 			if (reader != response)
 				return;
 			lastBytesAt = MonotonicClock.elapsedMillis();
@@ -483,12 +487,12 @@ final class GatewaySubscriptions {
 				log.warn("Malformed subscription stream: {}", e.getMessage());
 				dropped(response);
 			}
-		});
-		response.endHandler(v -> dropped(response));
-		response.exceptionHandler(e -> dropped(response));
+		}));
+		response.endHandler(v -> context.run(() -> dropped(response)));
+		response.exceptionHandler(e -> context.run(() -> dropped(response)));
 		response.resume();
 
-		watchdogTimer = context.owner().setPeriodic(SILENCE_MILLIS / 3, SILENCE_MILLIS / 3, t -> {
+		watchdogTimer = context.setPeriodic(SILENCE_MILLIS / 3, t -> {
 			if (reader == response && MonotonicClock.elapsedMillis() - lastBytesAt > SILENCE_MILLIS) {
 				log.debug("Subscription stream silent for {}ms; reconnecting", SILENCE_MILLIS);
 				dropped(response);
@@ -516,9 +520,9 @@ final class GatewaySubscriptions {
 	}
 
 	private void closeReader() {
-		if (watchdogTimer != 0) {
-			context.owner().cancelTimer(watchdogTimer);
-			watchdogTimer = 0;
+		if (watchdogTimer != NO_TIMER) {
+			context.cancelTimer(watchdogTimer);
+			watchdogTimer = NO_TIMER;
 		}
 		HttpClientResponse response = reader;
 		reader = null;
@@ -527,13 +531,13 @@ final class GatewaySubscriptions {
 	}
 
 	private void scheduleReconnect(long delayMillis) {
-		if (reconnectTimer != 0 || stopped || replaced || entries.isEmpty())
+		if (reconnectTimer != NO_TIMER || stopped || replaced || entries.isEmpty())
 			return;
 		long backoff = Math.min(MAX_BACKOFF_MILLIS, retryMillis << Math.min(attempts, 5));
 		long delay = Math.max(delayMillis, backoff) + ThreadLocalRandom.current().nextLong(1 + backoff / 4);
 		attempts++;
-		reconnectTimer = context.owner().setTimer(delay, t -> {
-			reconnectTimer = 0;
+		reconnectTimer = context.setTimer(delay, t -> {
+			reconnectTimer = NO_TIMER;
 			ensureReader();
 		});
 	}
@@ -647,31 +651,26 @@ final class GatewaySubscriptions {
 		return new HiggsException(409, "Another client is using this device's subscriptions: each client needs a device of its own");
 	}
 
-	// Answers on this class's context, whichever the transport answers on.
-	private <T> Future<T> onContext(Future<T> future) {
-		Promise<T> promise = Promise.promise();
-		future.onComplete(ar -> context.runOnContext(v -> promise.handle(ar)));
-		return promise.future();
-	}
-
 	/**
 	 * Ends every subscription and deletes the stream.
 	 *
 	 * @return when the gateway has been told, or failed to be
 	 */
 	Future<Void> stop() {
-		return ContextualFuture.callOnContext(context, () -> {
+		return context.call(() -> {
 			if (stopped)
-				return Future.<Void>succeededFuture();
+				return context.succeededFuture();
 			stopped = true;
 			cancelGrace();
-			if (reconnectTimer != 0) {
-				context.owner().cancelTimer(reconnectTimer);
-				reconnectTimer = 0;
+			if (reconnectTimer != NO_TIMER) {
+				context.cancelTimer(reconnectTimer);
+				reconnectTimer = NO_TIMER;
 			}
 			for (Entry entry : entries.values()) {
-				if (entry.retryTimer != 0)
-					context.owner().cancelTimer(entry.retryTimer);
+				if (entry.retryTimer != NO_TIMER) {
+					context.cancelTimer(entry.retryTimer);
+					entry.retryTimer = NO_TIMER;
+				}
 				for (Sub sub : entry.subs) {
 					sub.cancelled = true;
 					sub.ready.tryFail(new IllegalStateException("Node stopped"));
@@ -681,8 +680,8 @@ final class GatewaySubscriptions {
 			entries.clear();
 			closeReader();
 			if (!hadStream || replaced)
-				return Future.<Void>succeededFuture();
-			return onContext(transport.deleteStream()).<Void>mapEmpty().recover(e -> Future.succeededFuture());
+				return context.succeededFuture();
+			return context.onContext(transport.deleteStream()).<Void>mapEmpty().recover(e -> context.succeededFuture());
 		});
 	}
 }

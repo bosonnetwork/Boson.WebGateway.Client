@@ -34,19 +34,18 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
-import com.fasterxml.jackson.core.type.TypeReference;
 import io.vertx.core.Future;
 import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpClient;
 import io.vertx.core.http.HttpClientResponse;
+import io.vertx.core.http.HttpHeaders;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.core.http.HttpVersion;
 import io.vertx.core.http.RequestOptions;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.core.net.TrustOptions;
-import io.vertx.core.http.HttpHeaders;
 import io.vertx.ext.web.client.HttpRequest;
 import io.vertx.ext.web.client.HttpResponse;
 import io.vertx.ext.web.client.WebClient;
@@ -55,10 +54,11 @@ import org.jspecify.annotations.NullUnmarked;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.fasterxml.jackson.core.type.TypeReference;
 
+import io.bosonnetwork.AnnounceResult;
 import io.bosonnetwork.ConnectionStatusListener;
 import io.bosonnetwork.CryptoContext;
-import io.bosonnetwork.AnnounceResult;
 import io.bosonnetwork.Id;
 import io.bosonnetwork.Identity;
 import io.bosonnetwork.LookupOption;
@@ -82,8 +82,9 @@ import io.bosonnetwork.service.AccessScope;
 import io.bosonnetwork.utils.Base58;
 import io.bosonnetwork.utils.Hex;
 import io.bosonnetwork.vertx.ContextualFuture;
-import io.bosonnetwork.web.PaginatedResult;
+import io.bosonnetwork.vertx.VertxContext;
 import io.bosonnetwork.web.HttpDate;
+import io.bosonnetwork.web.PaginatedResult;
 import io.bosonnetwork.web.client.AccessTokenSource;
 import io.bosonnetwork.web.client.SelfIssuedAccessTokens;
 
@@ -287,7 +288,7 @@ public class HiggsNode implements Node {
 		// its body as it arrives.
 		httpClient = vertx.createHttpClient(options);
 		webClient = WebClient.wrap(httpClient, options);
-		subscriptions = new GatewaySubscriptions(vertx.getOrCreateContext(), new SubscriptionTransport(),
+		subscriptions = new GatewaySubscriptions(VertxContext.ofCurrentOrNew(vertx), new SubscriptionTransport(),
 				subscriptionGracePeriod);
 
 		Future<Void> future = fetchGatewayInfo().compose(info -> {
@@ -318,7 +319,7 @@ public class HiggsNode implements Node {
 		GatewaySubscriptions subs = subscriptions;
 		subscriptions = null;
 		Future<Void> stopped = subs != null ? subs.stop() : Future.succeededFuture();
-		return ContextualFuture.of(stopped.eventually(() -> {
+		return ContextualFuture.ofCaller(stopped.eventually(() -> {
 			closeClients();
 			return Future.succeededFuture();
 		}));
@@ -909,7 +910,7 @@ public class HiggsNode implements Node {
 		runningCheck();
 
 		GatewaySubscriptions subs = requireInitialized(subscriptions, "subscriptions");
-		return ContextualFuture.of(subs.subscribe(GatewaySubscriptions.Kind.VALUE, id, knownSequenceNumber, listener));
+		return ContextualFuture.ofCaller(subs.subscribe(GatewaySubscriptions.Kind.VALUE, id, knownSequenceNumber, listener));
 	}
 
 	/**
@@ -924,7 +925,7 @@ public class HiggsNode implements Node {
 		runningCheck();
 
 		GatewaySubscriptions subs = requireInitialized(subscriptions, "subscriptions");
-		return ContextualFuture.of(subs.subscribe(GatewaySubscriptions.Kind.PEER, id, -1, listener));
+		return ContextualFuture.ofCaller(subs.subscribe(GatewaySubscriptions.Kind.PEER, id, -1, listener));
 	}
 
 	// The gateway calls of the subscriptions, authenticated as every other request.
@@ -949,7 +950,7 @@ public class HiggsNode implements Node {
 
 		@Override
 		public Future<HttpClientResponse> openStream(@Nullable String lastEventId) {
-			return ContextualFuture.callOnVertxThread(vertx, () -> tokens.token().compose(token ->
+			return VertxContext.onVertxThread(vertx, () -> tokens.token().compose(token ->
 					openStream(token, lastEventId).compose(res -> {
 						// A refusal that blames our clock is retried once with a token it dates right.
 						if (res.statusCode() != 401 ||
@@ -997,8 +998,8 @@ public class HiggsNode implements Node {
 	private Future<HttpResponse<Buffer>> sendAuthenticated(HttpRequest<Buffer> request,
 			Function<HttpRequest<Buffer>, Future<HttpResponse<Buffer>>> send) {
 		// Issued from a Vert.x thread, where the host lookup may block: see
-		// ContextualFuture.callOnVertxThread.
-		return ContextualFuture.callOnVertxThread(vertx, () -> tokens.token()
+		// VertxContext.onVertxThread.
+		return VertxContext.onVertxThread(vertx, () -> tokens.token()
 				.compose(token -> send.apply(request.bearerTokenAuthentication(token))
 				.compose(res -> {
 					// The date of the refusal is how the token source learns that our clock, not our
